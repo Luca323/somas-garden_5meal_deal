@@ -817,13 +817,8 @@ func evaluatePlacement(v View, st InternalState, plotIdx int, totalCap, settled 
 	}
 	socialCompat := (totalCompat + 0.5*expectedNew) / math.Max(1.0, float64(len(pl.Residents))+expectedNew)
 	allyPresence := 0.0
-	if allyCount > 0 {
-		// Peak coalition synergy at 2-3 allies per plot; taper above 3 to spread across plots for Trade relief.
-		if allyCount <= 3 {
-			allyPresence = float64(allyCount) / 3.0
-		} else {
-			allyPresence = math.Max(0, 1.0-0.25*float64(allyCount-3))
-		}
+	if len(pl.Residents) > 0 {
+		allyPresence = float64(allyCount) / float64(len(pl.Residents))
 	}
 
 	expectedRegen := v.Settings.WeatherPersistence*pl.Regeneration + (1.0-v.Settings.WeatherPersistence)*avgRegen
@@ -876,8 +871,8 @@ func decidePlacement(v View, st InternalState) Action {
 		ev := evaluatePlacement(v, st, idx, totalCap, settled, avgRegen)
 		successProb := clamp(0.5*ev.ResourceSecurity+0.5*ev.SocialCompatibility, 0.1, 0.99)
 		// Expected Benefit combines Personal, Team (like-minded allies), and Collective prosperity weights.
-		personalTerm := (0.65*st.Identity.SelfPreservation + 0.35*st.Identity.PersonalProsperity) * (0.80*ev.ResourceSecurity + 0.20*ev.MindPotential)
-		teamTerm := st.Identity.TeamProsperity * (0.35*ev.AllyPresence + 0.65*ev.SocialCompatibility) * 0.20
+		personalTerm := (0.6*st.Identity.SelfPreservation + 0.4*st.Identity.PersonalProsperity) * (0.75*ev.ResourceSecurity + 0.25*ev.MindPotential)
+		teamTerm := st.Identity.TeamProsperity * (0.5*ev.AllyPresence + 0.5*ev.SocialCompatibility) * 0.35
 		collectiveTerm := (0.6*st.Identity.CollectiveProsperity + 0.4*st.Identity.Cooperation) * ev.SocialCompatibility
 		successBenefit := personalTerm + teamTerm + collectiveTerm + 0.85*ev.AuthorityPotential
 		failureBenefit := 0.2 * ev.MindPotential
@@ -967,9 +962,18 @@ func decideHarvest(v View, st InternalState) Action {
 		policyCap = q.Amount
 	}
 
-	maxStore := max(0, v.Settings.PersonalCapacity-v.Self.Food)
+	capLimit := v.Settings.PersonalCapacity
+	isTradeRep := false
+	if rep, ok := pl.Roles["trade"]; ok && rep == v.Self.ID && v.Settings.RepresentativeCapacity > capLimit {
+		capLimit = v.Settings.RepresentativeCapacity
+		isTradeRep = true
+	}
+	maxStore := max(0, capLimit-v.Self.Food)
 	dailyNeed := v.Settings.DailyFood
 	safeReserve := max(0, 2*dailyNeed-v.Self.Food)
+	if isTradeRep || pl.CropEvent == "bumper" {
+		safeReserve = max(safeReserve, 2*dailyNeed)
+	}
 	if float64(safeReserve) > policyCap {
 		safeReserve = int(math.Floor(policyCap))
 	}
@@ -1023,15 +1027,17 @@ func decideHarvest(v View, st InternalState) Action {
 			}
 		}
 		repBaseline := fairShare
-		if pl.Capacity > 0 && float64(stock) > 0.5*float64(pl.Capacity) {
+		if pl.CropEvent == "bumper" || (pl.Capacity > 0 && float64(stock) > 0.5*float64(pl.Capacity)) {
 			repBaseline = math.Max(fairShare, float64(safeReserve))
 		}
 		repCost := math.Max(0, float64(amt)-repBaseline) / math.Max(1.0, float64(dailyNeed)) * st.Identity.Fairness * 0.4
 
 		blightReserveBonus := 0.0
-		if pl.Capacity > 0 && float64(stock) > 0.70*float64(pl.Capacity) && float64(amt) <= math.Max(fairShare, float64(safeReserve)) {
+		if pl.CropEvent == "bumper" && float64(amt) <= policyCap {
+			blightReserveBonus = (0.7*st.Identity.CollectiveProsperity + 0.3*st.Identity.TeamProsperity) * 0.25 * float64(amt) / math.Max(1.0, float64(dailyNeed))
+		} else if pl.Capacity > 0 && float64(stock) > 0.70*float64(pl.Capacity) && float64(amt) <= math.Max(fairShare, float64(safeReserve)) {
 			blightReserveBonus = (0.7*st.Identity.CollectiveProsperity + 0.3*st.Identity.TeamProsperity) * 0.18 * float64(amt) / math.Max(1.0, float64(dailyNeed))
-		} else if pl.Capacity > 0 && float64(stock) > 0.5*float64(pl.Capacity) && v.Self.Food+amt <= 2*dailyNeed {
+		} else if pl.Capacity > 0 && float64(stock) > 0.5*float64(pl.Capacity) && (v.Self.Food+amt <= 2*dailyNeed || isTradeRep) {
 			blightReserveBonus = (0.7*st.Identity.CollectiveProsperity + 0.3*st.Identity.TeamProsperity) * 0.15 * float64(amt) / math.Max(1.0, float64(dailyNeed))
 		}
 
@@ -1178,15 +1184,58 @@ func motionSignature(in Proposal) string {
 	return in.Kind + ":" + in.Key + ":" + in.Rule.Mode
 }
 
+func isDesignatedProposer(v View, st InternalState, residents []int) bool {
+	if len(residents) == 0 {
+		return false
+	}
+	// Deduplicate ProposalCost among self + confirmed allies on the same plot without ceding Day 1 to non-proposers.
+	coalition := make([]int, 0, len(residents))
+	for _, rid := range residents {
+		if rid == v.Self.ID {
+			coalition = append(coalition, rid)
+		} else if prof, ok := st.Memory.SocialHistory[rid]; ok && prof.AllySupport >= prof.OppCount+2 && agentTrust(rid, st.Memory) >= 0.55 {
+			coalition = append(coalition, rid)
+		}
+	}
+	sort.Ints(coalition)
+	return len(coalition) > 0 && coalition[(v.Day-1)%len(coalition)] == v.Self.ID
+}
+
+func bestCoalitionNominee(v View, st InternalState, residents []int, roleKey string) int {
+	if allyID, found := openAllyNominee(v, st, v.Self.Plot, roleKey); found {
+		return allyID
+	}
+	// Deterministic coalition nominee so teammates never split ballots simultaneously.
+	bestID := v.Self.ID
+	for _, rid := range residents {
+		if rid == v.Self.ID {
+			continue
+		}
+		prof, ok := st.Memory.SocialHistory[rid]
+		if !ok || prof.AllySupport <= prof.OppCount || agentTrust(rid, st.Memory) < 0.58 {
+			continue
+		}
+		if roleKey == "trade" && rid < bestID {
+			bestID = rid
+		} else if roleKey == "justice" && rid > bestID {
+			bestID = rid
+		}
+	}
+	return bestID
+}
+
 func decideProposals(v View, st InternalState) Action {
 	if v.Self.Plot < 0 || v.Self.Plot >= len(v.Plots) {
 		return Action{}
 	}
 	pl := v.Plots[v.Self.Plot]
+	_, hasTrade := pl.Roles["trade"]
+	urgent := !pl.Government || !hasTrade
+	if !isDesignatedProposer(v, st, pl.Residents) {
+		return Action{}
+	}
 	reserve := st.Memory.Params.MindReserve
-	if !pl.Government {
-		reserve = v.Settings.VoteCost
-	} else if _, hasTrade := pl.Roles["trade"]; !hasTrade {
+	if urgent {
 		reserve = v.Settings.VoteCost
 	}
 	mindLeft := math.Max(0, v.Self.Mind-v.Self.Pledges["local"]-reserve)
@@ -1201,10 +1250,7 @@ func decideProposals(v View, st InternalState) Action {
 		nCand++
 	} else {
 		if curTrade, ok := pl.Roles["trade"]; !ok {
-			target := v.Self.ID
-			if allyID, found := openAllyNominee(v, st, pl.ID, "trade"); found {
-				target = allyID
-			}
+			target := bestCoalitionNominee(v, st, pl.Residents, "trade")
 			candidates[nCand] = Proposal{Kind: "elect", Plot: pl.ID, Key: "trade", Target: target}
 			nCand++
 		} else if curTrade != v.Self.ID && (st.CliqueBiasDetected > st.Memory.Params.RevokeThreshold || agentTrust(curTrade, st.Memory) < 0.40) {
@@ -1213,10 +1259,7 @@ func decideProposals(v View, st InternalState) Action {
 		}
 
 		if curJustice, ok := pl.Roles["justice"]; !ok {
-			target := v.Self.ID
-			if allyID, found := openAllyNominee(v, st, pl.ID, "justice"); found {
-				target = allyID
-			}
+			target := bestCoalitionNominee(v, st, pl.Residents, "justice")
 			candidates[nCand] = Proposal{Kind: "elect", Plot: pl.ID, Key: "justice", Target: target}
 			nCand++
 		} else if curJustice != v.Self.ID && (st.CliqueBiasDetected > st.Memory.Params.RevokeThreshold || agentTrust(curJustice, st.Memory) < 0.40) {
@@ -1675,12 +1718,16 @@ func decideTransfers(v View, st InternalState) Action {
 	}
 
 	if tradeID == v.Self.ID {
+		if !anyBlight {
+			return a
+		}
+		repSurplus := max(0, v.Self.Food-v.Settings.DailyFood)
 		for _, other := range v.Plots {
 			if other.ID == pl.ID || other.AidNeeded <= 0 {
 				continue
 			}
 			if recipient, ok := other.Roles["trade"]; ok {
-				amt := min(surplus, other.AidNeeded)
+				amt := min(repSurplus, other.AidNeeded)
 				if amt > 0 && st.Identity.LeadershipResp >= 0.3 {
 					a.Gift = &Offer{To: recipient, Amount: amt}
 					recordTag(st.Memory, "relief_given")
@@ -1690,7 +1737,8 @@ func decideTransfers(v View, st InternalState) Action {
 		}
 	} else {
 		repTrust := agentTrust(tradeID, st.Memory)
-		if anyBlight && repTrust >= 0.3 {
+		// Only donate during active blights so rival Trade holders (e.g. Barons/Locusts) cannot eat proactive donations.
+		if anyBlight && repTrust >= 0.30 {
 			amt := surplus
 			if v.Settings.RepresentativeCapacity > 0 {
 				amt = min(amt, v.Settings.RepresentativeCapacity)
@@ -1711,38 +1759,53 @@ func decideTransfers(v View, st InternalState) Action {
 func decideConsumption(v View, st InternalState) Action {
 	foodAvail := v.Self.Food
 	bestEat := 0
-	if foodAvail > 0 {
-		targetBuffer := 2 * v.Settings.DailyFood
-		eatAboveBuffer := max(0, foodAvail-targetBuffer)
-		candidates := [5]int{
-			0,
-			min(foodAvail, v.Settings.DailyFood),
-			min(foodAvail, int(math.Round(float64(v.Settings.DailyFood)*1.5))),
-			eatAboveBuffer,
-			foodAvail,
+	isTradeRep := false
+	if v.Self.Plot >= 0 && v.Self.Plot < len(v.Plots) {
+		if rep, ok := v.Plots[v.Self.Plot].Roles["trade"]; ok && rep == v.Self.ID {
+			isTradeRep = true
 		}
-		bestPotential := -math.MaxFloat64
-		lifeRatio := st.RemainingLifetime / st.TotalGenerationDays
-		denom := math.Max(1.0, float64(targetBuffer))
+	}
 
-		for _, amt := range candidates {
-			immUtil := estimateFoodUtility(amt, v)
-			if amt > v.Settings.DailyFood && st.RemainingLifetime > 4 && foodAvail <= targetBuffer {
-				base := estimateFoodUtility(v.Settings.DailyFood, v)
-				immUtil = base + (immUtil-base)*(1.0-0.6*lifeRatio)
+	if foodAvail > 0 {
+		// Accountability: as Trade, protect the public relief chest until the final day before meteor reset.
+		if isTradeRep && v.Day < v.Settings.Days {
+			bestEat = min(foodAvail, v.Settings.DailyFood)
+			if v.Settings.RepresentativeCapacity > 0 && foodAvail > v.Settings.RepresentativeCapacity*3/4 {
+				bestEat = min(foodAvail, v.Settings.DailyFood+1)
 			}
-			saved := foodAvail - amt
-			effectiveSaved := math.Min(float64(saved), float64(targetBuffer))
-			bufferWeight := math.Max(st.EnvironmentalRisk, 0.35)
-			if st.RemainingLifetime <= 4 {
-				bufferWeight = 0
+		} else {
+			targetBuffer := 2 * v.Settings.DailyFood
+			eatAboveBuffer := max(0, foodAvail-targetBuffer)
+			candidates := [5]int{
+				0,
+				min(foodAvail, v.Settings.DailyFood),
+				min(foodAvail, int(math.Round(float64(v.Settings.DailyFood)*1.5))),
+				eatAboveBuffer,
+				foodAvail,
 			}
-			bufferVal := math.Min(1.0, effectiveSaved/denom) * bufferWeight * lifeRatio * 1.5
-			personalW := 0.75*st.Identity.SelfPreservation + 0.25*st.Identity.PersonalProsperity
-			potential := personalW*immUtil + st.Identity.LongTerm*bufferVal
-			if potential > bestPotential {
-				bestPotential = potential
-				bestEat = amt
+			bestPotential := -math.MaxFloat64
+			lifeRatio := st.RemainingLifetime / st.TotalGenerationDays
+			denom := math.Max(1.0, float64(targetBuffer))
+
+			for _, amt := range candidates {
+				immUtil := estimateFoodUtility(amt, v)
+				if amt > v.Settings.DailyFood && st.RemainingLifetime > 4 && foodAvail <= targetBuffer {
+					base := estimateFoodUtility(v.Settings.DailyFood, v)
+					immUtil = base + (immUtil-base)*(1.0-0.6*lifeRatio)
+				}
+				saved := foodAvail - amt
+				effectiveSaved := math.Min(float64(saved), float64(targetBuffer))
+				bufferWeight := math.Max(st.EnvironmentalRisk, 0.35)
+				if st.RemainingLifetime <= 4 {
+					bufferWeight = 0
+				}
+				bufferVal := math.Min(1.0, effectiveSaved/denom) * bufferWeight * lifeRatio * 1.5
+				personalW := 0.75*st.Identity.SelfPreservation + 0.25*st.Identity.PersonalProsperity
+				potential := personalW*immUtil + st.Identity.LongTerm*bufferVal
+				if potential > bestPotential {
+					bestPotential = potential
+					bestEat = amt
+				}
 			}
 		}
 	}

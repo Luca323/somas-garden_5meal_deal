@@ -104,15 +104,20 @@ replace selforg-garden => ${repoRoot.replace(/\\/g, "/")}
     await writeFile(join(tmpRoot, "go.mod"), goMod, "utf8");
     await copyFile(join(expDir, "bench_template.go"), join(tmpRoot, "main.go"));
 
+    const targetResults = smoke ? join(tmpRoot, "smoke_results") : resultsDir;
+    const targetFigures = smoke ? join(tmpRoot, "smoke_figures") : figuresDir;
+    await mkdir(targetResults, { recursive: true });
+    await mkdir(targetFigures, { recursive: true });
+
     const goBin = resolveGoBinary();
-    const goArgs = ["run", "-tags", "agent", ".", "-out", resultsDir];
+    const goArgs = ["run", "-tags", "agent", ".", "-out", targetResults];
     if (smoke) goArgs.push("-smoke");
     if (workersFlag) goArgs.push("-workers", workersFlag.split("=")[1]);
 
     await runProcess(goBin, goArgs, tmpRoot);
 
     if (!skipPlot) {
-      await runProcess("python", [join(expDir, "plot_results.py"), resultsDir, figuresDir], expDir);
+      await runProcess("python", [join(expDir, "plot_results.py"), targetResults, targetFigures], expDir);
     }
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });

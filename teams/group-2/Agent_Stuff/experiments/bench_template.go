@@ -66,6 +66,8 @@ type runRow struct {
 	SanctionsIssued   int     `json:"sanctionsIssued"`
 	ReliefCarrots     int     `json:"reliefCarrotsGifted"`
 	PoliticalMind     float64 `json:"politicalMindSpent"`
+	AvgWorldGini      float64 `json:"avgWorldGini"`
+	AvgTeamGini       float64 `json:"avgTeamGini"`
 	Panics            int     `json:"panics"`
 }
 
@@ -78,6 +80,8 @@ type monthlyRow struct {
 	Team       string  `json:"team"`
 	MeanScore  float64 `json:"meanScore"`
 	Exclusions int     `json:"exclusions"`
+	WorldGini  float64 `json:"worldGini"`
+	TeamGini   float64 `json:"teamGini"`
 }
 
 type jobInput struct {
@@ -337,11 +341,23 @@ func runJob(in jobInput) jobOutput {
 
 	totals := make([]float64, nTeams)
 	exclTotals := make([]int, nTeams)
+	worldGiniSum := 0.0
+	teamGiniSum := make([]float64, nTeams)
 	var monthly []monthlyRow
 	for _, m := range w.Months {
+		wGini := giniCoefficient(m.Scores)
+		worldGiniSum += wGini
+		byTeam := make([][]float64, nTeams)
+		for id, sc := range m.Scores {
+			if id >= 0 && id < len(agentTeam) {
+				byTeam[agentTeam[id]] = append(byTeam[agentTeam[id]], sc)
+			}
+		}
 		for i, t := range m.Teams {
 			totals[i] += t.Mean
 			exclTotals[i] += t.Exclusions
+			tGini := giniCoefficient(byTeam[i])
+			teamGiniSum[i] += tGini
 			if in.Spec.ExpType == "scenario" {
 				monthly = append(monthly, monthlyRow{
 					Suite:      in.Suite,
@@ -352,6 +368,8 @@ func runJob(in jobInput) jobOutput {
 					Team:       t.Name,
 					MeanScore:  round3(t.Mean),
 					Exclusions: t.Exclusions,
+					WorldGini:  round3(wGini),
+					TeamGini:   round3(tGini),
 				})
 			}
 		}
@@ -428,11 +446,38 @@ func runJob(in jobInput) jobOutput {
 			SanctionsIssued:   sanctions[i],
 			ReliefCarrots:     reliefCarrots[i],
 			PoliticalMind:     round3(polMindSum[i] / float64(max(1, in.Copies))),
+			AvgWorldGini:      round3(worldGiniSum / float64(max(1, len(w.Months)))),
+			AvgTeamGini:       round3(teamGiniSum[i] / float64(max(1, len(w.Months)))),
 			Panics:            panics[i],
 		}
 	}
 
 	return jobOutput{Rows: rows, Monthly: monthly, Elapsed: time.Since(start)}
+}
+
+func giniCoefficient(vals []float64) float64 {
+	n := len(vals)
+	if n <= 1 {
+		return 0
+	}
+	sorted := make([]float64, n)
+	sum := 0.0
+	for i, v := range vals {
+		if v < 0 {
+			v = 0
+		}
+		sorted[i] = v
+		sum += v
+	}
+	if sum <= 0 {
+		return 0
+	}
+	sort.Float64s(sorted)
+	weighted := 0.0
+	for i, v := range sorted {
+		weighted += float64(2*(i+1)-n-1) * v
+	}
+	return weighted / (float64(n) * sum)
 }
 
 func round3(v float64) float64 {
@@ -558,7 +603,8 @@ func writeRawCSV(path string, rows []runRow) {
 		"gov_plot_days", "trade_days", "justice_days", "office_share_ratio",
 		"avg_voting_tokens", "token_share", "proposals_authored", "proposals_passed", "proposal_pass_rate",
 		"ranked_days", "quota_days", "participation_days",
-		"sanctions_issued", "relief_carrots_gifted", "political_mind_spent", "panics",
+		"sanctions_issued", "relief_carrots_gifted", "political_mind_spent",
+		"avg_world_gini", "avg_team_gini", "panics",
 	})
 	for _, r := range rows {
 		_ = w.Write([]string{
@@ -572,6 +618,7 @@ func writeRawCSV(path string, rows []runRow) {
 			strconv.Itoa(r.ProposalsAuthored), strconv.Itoa(r.ProposalsPassed), fmt.Sprintf("%.3f", r.ProposalPassRate),
 			strconv.Itoa(r.RankedDays), strconv.Itoa(r.QuotaDays), strconv.Itoa(r.ParticipationDays),
 			strconv.Itoa(r.SanctionsIssued), strconv.Itoa(r.ReliefCarrots), fmt.Sprintf("%.3f", r.PoliticalMind),
+			fmt.Sprintf("%.3f", r.AvgWorldGini), fmt.Sprintf("%.3f", r.AvgTeamGini),
 			strconv.Itoa(r.Panics),
 		})
 	}
@@ -588,11 +635,12 @@ func writeMonthlyCSV(path string, rows []monthlyRow) {
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
-	_ = w.Write([]string{"suite", "experiment_type", "scenario", "seed", "month", "team", "mean_score", "exclusions"})
+	_ = w.Write([]string{"suite", "experiment_type", "scenario", "seed", "month", "team", "mean_score", "exclusions", "world_gini", "team_gini"})
 	for _, r := range rows {
 		_ = w.Write([]string{
 			r.Suite, r.ExpType, r.Scenario, strconv.FormatInt(r.Seed, 10), strconv.Itoa(r.Month),
 			r.Team, fmt.Sprintf("%.3f", r.MeanScore), strconv.Itoa(r.Exclusions),
+			fmt.Sprintf("%.3f", r.WorldGini), fmt.Sprintf("%.3f", r.TeamGini),
 		})
 	}
 	w.Flush()

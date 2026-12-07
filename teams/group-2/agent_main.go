@@ -469,7 +469,20 @@ func updateSocialAndEnv(v View, m *Memory, id Identity) {
 				p.Cooperativeness = clamp(p.Cooperativeness-0.10*(0.5+id.Intolerance), 0, 1)
 				p.Confidence = clamp(float64(p.Observations)/10.0, 0, 1)
 			}
-		case "received", "relief_planted", "relief_used":
+		case "received":
+			// In "received", ev.Actor is the recipient and ev.Members[0] is the sender.
+			if len(ev.Members) > 0 {
+				sender := ev.Members[0]
+				if sender >= 0 && sender != v.Self.ID {
+					p := ensureAgent(m, sender)
+					p.Observations++
+					p.LastSeenDay = v.AbsoluteDay
+					p.Trustworthiness = clamp(p.Trustworthiness+0.15*id.Forgiveness, 0, 1)
+					p.Cooperativeness = clamp(p.Cooperativeness+0.12*id.Cooperation+0.05, 0, 1)
+					p.Confidence = clamp(float64(p.Observations)/10.0, 0, 1)
+				}
+			}
+		case "relief_planted", "relief_used":
 			if ev.Actor >= 0 && ev.Actor != v.Self.ID {
 				p := ensureAgent(m, ev.Actor)
 				p.Observations++
@@ -478,21 +491,21 @@ func updateSocialAndEnv(v View, m *Memory, id Identity) {
 				p.Cooperativeness = clamp(p.Cooperativeness+0.12*id.Cooperation+0.05, 0, 1)
 				p.Confidence = clamp(float64(p.Observations)/10.0, 0, 1)
 			}
-			if ev.Kind == "relief_planted" || ev.Kind == "relief_used" {
-				ensurePlotStats(m, ev.Plot).Rescues++
-			}
+			ensurePlotStats(m, ev.Plot).Rescues++
 		case "sanction_applied":
-			if ev.Target >= 0 && ev.Target != v.Self.ID {
-				p := ensureAgent(m, ev.Target)
+			// In "sanction_applied", ev.Actor is the sanctioned resident (ev.Target is -1).
+			if ev.Actor >= 0 && ev.Actor != v.Self.ID {
+				p := ensureAgent(m, ev.Actor)
 				p.Observations++
 				p.LastSeenDay = v.AbsoluteDay
 				p.OffenceFrequency += 0.5
 				p.OffenceLog = append(p.OffenceLog, v.AbsoluteDay)
-				if ev.Actor >= 0 && ev.Actor != v.Self.ID {
-					// If a trusted Justice officer sanctioned target, record negative peer recommendation.
-					officerTrust := agentTrust(ev.Actor, m)
-					if officerTrust >= 0.55 {
-						addPeerRecommendation(p, officerTrust, 0.25)
+				if ev.Plot >= 0 && ev.Plot < len(v.Plots) {
+					if officerID, ok := v.Plots[ev.Plot].Roles["justice"]; ok && officerID >= 0 && officerID != v.Self.ID {
+						officerTrust := agentTrust(officerID, m)
+						if officerTrust >= 0.55 {
+							addPeerRecommendation(p, officerTrust, 0.25)
+						}
 					}
 				}
 			}
@@ -1676,25 +1689,43 @@ func decideTransfers(v View, st InternalState) Action {
 	pl := v.Plots[v.Self.Plot]
 
 	if justiceID, ok := pl.Roles["justice"]; ok && justiceID == v.Self.ID && len(v.SanctionCases) > 0 {
-		c := v.SanctionCases[0]
-		sanction := "fine"
-		trust := agentTrust(c.Target, st.Memory)
-		if prof, exists := st.Memory.SocialHistory[c.Target]; exists {
-			if prof.OffenceFrequency > maxToleratedOffences && trust < (0.25+0.20*st.Identity.Intolerance) {
-				sanction = "last_place"
-			} else if c.Amount <= 1 && prof.OffenceFrequency <= 1 && trust >= 0.5 {
-				sanction = "warning"
-			}
-		} else if c.Amount <= 1 {
-			sanction = "warning"
+		availMind := v.Self.Mind
+		for _, pledged := range v.Self.Pledges {
+			availMind -= pledged
 		}
-		a.Orders = []Order{{
-			Kind:     "sanction",
-			Plot:     pl.ID,
-			Target:   c.Target,
-			Evidence: c.Evidence,
-			Sanction: sanction,
-		}}
+		for _, c := range v.SanctionCases {
+			if availMind+1e-7 < v.Settings.JusticeCost {
+				break
+			}
+			sanction := "fine"
+			amount := c.Amount
+			trust := agentTrust(c.Target, st.Memory)
+			if prof, exists := st.Memory.SocialHistory[c.Target]; exists {
+				if prof.OffenceFrequency > maxToleratedOffences && trust < (0.25+0.20*st.Identity.Intolerance) {
+					sanction = "lastPlace"
+					amount = 0
+				} else if c.Amount <= 1 && prof.OffenceFrequency <= 1 && trust >= 0.5 {
+					sanction = "warning"
+					amount = 0
+				}
+			} else if c.Amount <= 1 {
+				sanction = "warning"
+				amount = 0
+			}
+			if sanction == "fine" && amount <= 0 {
+				sanction = "warning"
+				amount = 0
+			}
+			a.Orders = append(a.Orders, Order{
+				Kind:     "sanction",
+				Plot:     pl.ID,
+				Target:   c.Target,
+				Evidence: c.Evidence,
+				Sanction: sanction,
+				Amount:   amount,
+			})
+			availMind -= v.Settings.JusticeCost
+		}
 	}
 
 	tradeID, hasTrade := pl.Roles["trade"]

@@ -85,6 +85,8 @@ def load_raw(path):
                 "sanctions_issued": int(r["sanctions_issued"]),
                 "relief_carrots_gifted": int(r["relief_carrots_gifted"]),
                 "political_mind_spent": float(r["political_mind_spent"]),
+                "avg_world_gini": float(r.get("avg_world_gini", 0.0)),
+                "avg_team_gini": float(r.get("avg_team_gini", 0.0)),
                 "panics": int(r["panics"]),
             })
     return rows
@@ -102,6 +104,8 @@ def load_monthly(path):
                 "team": r["team"],
                 "mean_score": float(r["mean_score"]),
                 "exclusions": int(r["exclusions"]),
+                "world_gini": float(r.get("world_gini", 0.0)),
+                "team_gini": float(r.get("team_gini", 0.0)),
             })
     return rows
 
@@ -398,6 +402,62 @@ def plot_power_vs_score(rows, out_path):
     plt.close(fig)
 
 
+def plot_gini_inequality(rows, out_path):
+    sc_rows = [r for r in rows if r["experiment_type"] == "scenario"]
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.4), dpi=150)
+
+    # Left: Within-Team Gini across all 6 scenarios (Suite B - All Groups)
+    ax = axes[0]
+    g_rows = [r for r in sc_rows if r["suite"] == "groups"]
+    scenarios = [s for s in SCENARIO_ORDER if any(r["scenario"] == s for r in g_rows)]
+    teams = ordered_teams(g_rows, "groups")
+    if scenarios and teams:
+        width = 0.80 / len(teams)
+        x_base = list(range(len(scenarios)))
+        for ti, team in enumerate(teams):
+            means, sds = [], []
+            for sc in scenarios:
+                m, sd = mean_sd([r["avg_team_gini"] for r in g_rows if r["scenario"] == sc and r["team"] == team])
+                means.append(m)
+                sds.append(sd)
+            xs = [x + (ti - (len(teams) - 1) / 2.0) * width for x in x_base]
+            ax.bar(
+                xs, means, width=width * 0.92, yerr=sds, capsize=2,
+                label=team, color=PALETTE.get(team, "#7f7f7f"),
+                edgecolor="#000000" if team == "Group 2" else "none",
+                linewidth=1.2 if team == "Group 2" else 0.0,
+            )
+        ax.set_xticks(x_base)
+        ax.set_xticklabels([SCENARIO_LABELS.get(s, s) for s in scenarios], fontsize=9)
+    ax.set_ylabel("Within-Team Gini Coefficient (0 = Equal, 1 = Max)")
+    ax.set_title("Within-Team Score Inequality (Suite B: All 6 Groups)", fontsize=11, fontweight="bold")
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.legend(ncol=2, fontsize=8, loc="upper right")
+
+    # Right: World-Wide Gini across scenarios (Suite A vs Suite B)
+    ax = axes[1]
+    for suite, label, color, marker in [("presets", "Suite A (Presets World)", "#1f77b4", "o"), ("groups", "Suite B (All-Groups World)", "#d62728", "s")]:
+        s_rows = [r for r in sc_rows if r["suite"] == suite and r["team"] == "Group 2"]
+        sc_list = [s for s in SCENARIO_ORDER if any(r["scenario"] == s for r in s_rows)]
+        ys, sds = [], []
+        for sc in sc_list:
+            m, sd = mean_sd([r["avg_world_gini"] for r in s_rows if r["scenario"] == sc])
+            ys.append(m)
+            sds.append(sd)
+        ax.errorbar(range(len(sc_list)), ys, yerr=sds, marker=marker, linewidth=2.2, capsize=3, label=label, color=color)
+        ax.set_xticks(range(len(sc_list)))
+        ax.set_xticklabels([SCENARIO_LABELS.get(s, s) for s in sc_list], fontsize=9)
+    ax.set_ylabel("World-Wide Gini Coefficient")
+    ax.set_title("Societal Score Inequality (World Gini Across Scenarios)", fontsize=11, fontweight="bold")
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(fontsize=9)
+
+    fig.suptitle("Distributive Fairness: Gini Inequality Analysis", fontsize=13, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+
+
 def write_markdown_tables(rows, out_path):
     sc_rows = [r for r in rows if r["experiment_type"] == "scenario"]
     lines = ["# Benchmark Summary Tables\n"]
@@ -421,12 +481,14 @@ def write_markdown_tables(rows, out_path):
             rk, _ = mean_sd([r["rank"] for r in sub if r["team"] == t])
             lines.append(f"| **{t}** | " + " | ".join(cells) + f" | **{om:.1f}** | {rk:.2f} |")
 
-        lines.append("\n### Power Accumulation & Survival (Averaged Across All 6 Scenarios)\n")
-        lines.append("| Team | Survival % | Office Ratio (×1/6) | Trade Days | Justice Days | Avg Tokens | Props Passed (Rate) | Sanctions | Relief Gifted | Pol. Mind | Panics |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("\n### Power Accumulation, Fairness & Survival (Averaged Across All 6 Scenarios)\n")
+        lines.append("| Team | Survival % | Team Gini | World Gini | Office Ratio (×1/6) | Trade Days | Justice Days | Avg Tokens | Props Passed (Rate) | Sanctions | Relief Gifted | Pol. Mind | Panics |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for t in teams:
             tr = [r for r in sub if r["team"] == t]
             surv, _ = mean_sd([r["survival_rate"] * 100 for r in tr])
+            tg, _ = mean_sd([r["avg_team_gini"] for r in tr])
+            wg, _ = mean_sd([r["avg_world_gini"] for r in tr])
             off, _ = mean_sd([r["office_share_ratio"] for r in tr])
             td, _ = mean_sd([r["trade_days"] for r in tr])
             jd, _ = mean_sd([r["justice_days"] for r in tr])
@@ -438,7 +500,7 @@ def write_markdown_tables(rows, out_path):
             pm, _ = mean_sd([r["political_mind_spent"] for r in tr])
             pan = sum(r["panics"] for r in tr)
             lines.append(
-                f"| **{t}** | {surv:.1f}% | {off:.2f}× | {td:.0f} | {jd:.0f} | {tok:.2f} | {pp:.1f} ({pr:.0f}%) | {sanc:.1f} | {rel:.0f} | {pm:.1f} | {pan} |"
+                f"| **{t}** | {surv:.1f}% | {tg:.3f} | {wg:.3f} | {off:.2f}× | {td:.0f} | {jd:.0f} | {tok:.2f} | {pp:.1f} ({pr:.0f}%) | {sanc:.1f} | {rel:.0f} | {pm:.1f} | {pan} |"
             )
 
     with open(out_path, "w", encoding="utf-8") as f:
@@ -464,8 +526,9 @@ def main():
     plot_monthly_curves(monthly_rows, os.path.join(fig_dir, "05_monthly_adaptation_curves.png"))
     plot_power_accumulation(raw_rows, os.path.join(fig_dir, "06_governance_and_power_accumulation.png"))
     plot_power_vs_score(raw_rows, os.path.join(fig_dir, "07_power_vs_score_tradeoff.png"))
+    plot_gini_inequality(raw_rows, os.path.join(fig_dir, "08_gini_inequality.png"))
     write_markdown_tables(raw_rows, os.path.join(res_dir, "tables.md"))
-    print(f"Generated 7 figures in {fig_dir} and summary tables in {os.path.join(res_dir, 'tables.md')}")
+    print(f"Generated 8 figures in {fig_dir} and summary tables in {os.path.join(res_dir, 'tables.md')}")
 
 
 if __name__ == "__main__":
